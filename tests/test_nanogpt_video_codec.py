@@ -13,8 +13,9 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from av1_convnet import execute_av1_38frame_convnet
+from benchmark import run_full_benchmark
 from model import GPT, GPTConfig, apply_zero_gather_gauge
-from video_codec import compress_nanogpt_via_video_codec, encode_decode_weight_video_stack
+from video_codec import GPUPowerMeter, compress_nanogpt_via_video_codec, convert_nanogpt_to_onsm_nf4, encode_decode_weight_video_stack
 
 
 def test_proposition1_zero_gather_gauge_exact_invariance() -> None:
@@ -69,3 +70,47 @@ def test_av1_38frame_obu_convnet_conformance(tmp_path: Path) -> None:
     assert meta["trace_headers_rc"] == 0
     assert meta["libdav1d_rc"] == 0
     assert ivf.exists() and ivf.stat().st_size > 1000
+
+
+def test_measure_tps_energy_cpu_fallback(tmp_path: Path) -> None:
+    meter = GPUPowerMeter(enable_hw=False)
+    assert meter.available is False
+    assert meter.backend == "cpu_fallback"
+
+    torch.manual_seed(19)
+    cfg = GPTConfig(block_size=32, vocab_size=65, n_layer=2, n_head=2, n_embd=64, dropout=0.0, bias=True)
+    base = GPT(cfg).eval()
+    apply_zero_gather_gauge(base)
+    nf4_m, bpw = convert_nanogpt_to_onsm_nf4(base, dtype=torch.float32)
+    x = torch.randint(0, 65, (1, 16), dtype=torch.long)
+    with torch.no_grad():
+        logits_ref, _ = base(x)
+        logits_nf4, _ = nf4_m(x)
+    assert logits_nf4.shape == logits_ref.shape
+    assert 2.0 < bpw < 8.0
+
+    summary = run_full_benchmark(
+        out_dir=tmp_path,
+        device_str="cpu",
+        allow_hw=False,
+        max_iters=3,
+        skip_convnet=True,
+        measure_tps_energy=True,
+        tps_min_window_sec=0.01,
+    )
+    telem = summary["tps_and_energy_telemetry"]
+    assert telem["power_meter"]["backend"] == "cpu_fallback"
+    for arm_k in (
+        "0_Normal_FP16_Baseline",
+        "3_H264_8b_GaugeAligned_RawY",
+        "5_HEVC_10b_GaugeAligned_RawY",
+        "7_AV1_10b_GaugeAligned_RawY",
+        "8_AV1_10b_GaugeAligned_UltraLowQP38",
+        "7b_AV1_10b_Persistent_NVDEC_Concurrent_SkillSwap",
+        "9b_OnSM_NF4_PerToken_Dequant",
+    ):
+        assert telem["arms"][arm_k]["steady_state_tps"] > 0.0
+
+    for rel in ("model.py", "video_codec.py", "av1_convnet.py", "benchmark.py", "README.md"):
+        txt = (ROOT / rel).read_text(encoding="utf-8")
+        assert "\u2014" not in txt, f"Forbidden U+2014 em dash in {rel}"

@@ -14,18 +14,23 @@ Supports direct head-to-head comparison across:
 from __future__ import annotations
 
 import copy
+import ctypes
 import json
 import math
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import zlib
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
+import torch.nn as nn
+import torch.nn.functional as F
 
 from model import GPT, GPTConfig, apply_zero_gather_gauge, collect_nanogpt_weight_families
 
@@ -92,12 +97,12 @@ def probe_ffmpeg_hardware_codecs(allow_hw: bool = True) -> Dict[str, bool]:
         td_p = Path(td)
         raw8 = td_p / "p8.yuv"
         raw10 = td_p / "p10.yuv"
-        y8 = np.full((2, 128, 128), 128, dtype=np.uint8)
-        uv8 = np.full((2, 64, 64), 128, dtype=np.uint8)
+        y8 = np.full((2, 256, 256), 128, dtype=np.uint8)
+        uv8 = np.full((2, 128, 128), 128, dtype=np.uint8)
         raw8.write_bytes(b"".join(y8[i].tobytes() + uv8[i].tobytes() + uv8[i].tobytes() for i in range(2)))
 
-        y10 = np.full((2, 128, 128), 512, dtype="<u2")
-        uv10 = np.full((2, 64, 64), 512, dtype="<u2")
+        y10 = np.full((2, 256, 256), 512, dtype="<u2")
+        uv10 = np.full((2, 128, 128), 512, dtype="<u2")
         raw10.write_bytes(b"".join(y10[i].tobytes() + uv10[i].tobytes() + uv10[i].tobytes() for i in range(2)))
 
         probes = [
@@ -119,7 +124,7 @@ def probe_ffmpeg_hardware_codecs(allow_hw: bool = True) -> Dict[str, bool]:
                         "-pix_fmt",
                         pix,
                         "-s:v",
-                        "128x128",
+                        "256x256",
                         "-r",
                         "30",
                         "-i",
@@ -289,7 +294,7 @@ def encode_decode_weight_video_stack(
             ]
 
             if codec == "h264":
-                if caps["h264_nvenc"] and not lossless:
+                if caps["h264_nvenc"] and not lossless and sh >= 160 and sw >= 160:
                     enc_used = "h264_nvenc"
                     cmd_e = [*base_in, "-c:v", "h264_nvenc", "-preset", "p4", "-rc", "constqp", "-qp", str(qp), "-pix_fmt", pix_fmt, str(seg_path)]
                 else:
@@ -299,7 +304,7 @@ def encode_decode_weight_video_stack(
                 dec_used = "h264_cuvid" if (caps["h264_cuvid"] and not lossless) else "h264"
                 dec_flags = ["-c:v", "h264_cuvid"] if dec_used == "h264_cuvid" else []
             elif codec == "hevc":
-                if caps["hevc_nvenc"]:
+                if caps["hevc_nvenc"] and sh >= 256 and sw >= 256:
                     enc_used = "hevc_nvenc"
                     if lossless:
                         cmd_e = [*base_in, "-c:v", "hevc_nvenc", "-preset", "p4", "-tune", "lossless", "-pix_fmt", pix_fmt, str(seg_path)]
@@ -312,9 +317,10 @@ def encode_decode_weight_video_stack(
                 dec_used = "hevc_cuvid" if caps["hevc_cuvid"] else "hevc"
                 dec_flags = ["-c:v", "hevc_cuvid"] if dec_used == "hevc_cuvid" else []
             else:
-                if caps["av1_nvenc"] and not lossless:
+                if caps["av1_nvenc"] and not lossless and sh >= 256 and sw >= 256:
                     enc_used = "av1_nvenc"
-                    cmd_e = [*base_in, "-c:v", "av1_nvenc", "-preset", "p4", "-rc", "constqp", "-qp", str(qp), "-pix_fmt", pix_fmt, str(seg_path)]
+                    nvenc_q = min(255, max(1, int(round(float(qp) * 3.85)))) if qp <= 63 else int(qp)
+                    cmd_e = [*base_in, "-c:v", "av1_nvenc", "-preset", "p4", "-rc", "constqp", "-qp", str(nvenc_q), "-pix_fmt", "p010le", str(seg_path)]
                 elif lossless:
                     enc_used = "libaom-av1"
                     cmd_e = [*base_in, "-c:v", "libaom-av1", "-cpu-used", "8", "-usage", "realtime", "-aom-params", "lossless=1", "-pix_fmt", pix_fmt, str(seg_path)]
@@ -671,3 +677,348 @@ class PersistentNVDECStreamer:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
+
+
+_NF4_MIDPOINTS = (0.5 * (_NF4_LEVELS[:-1] + _NF4_LEVELS[1:])).astype(np.float32)
+
+
+class GPUPowerMeter:
+    """`20 Hz` hardware GPU power and energy meter (`pynvml` / `libnvidia-ml.so.1` / persistent `nvidia-smi`).
+
+    Remains strictly disabled on CPU or when `enable_hw=False` so CPU runs never query host GPUs.
+    """
+
+    def __init__(self, *, enable_hw: bool, sample_hz: float = 20.0) -> None:
+        self.sample_hz = float(sample_hz)
+        self.interval_sec = 1.0 / max(1.0, self.sample_hz)
+        self.available = False
+        self.backend = "cpu_fallback"
+        self.hw_energy_counter_supported = False
+        self.idle_watts = 0.0
+        self.idle_watts_std = 0.0
+        self.idle_samples = 0
+
+        self._samples: List[Tuple[float, float]] = []
+        self._lock = threading.Lock()
+        self._stop = False
+        self._thread: Optional[threading.Thread] = None
+        self._smi_proc: Optional[subprocess.Popen[str]] = None
+        self._latest_smi_watts: Optional[float] = None
+        self._read_watts_fn: Any = None
+        self._read_energy_mj_fn: Any = None
+
+        if not enable_hw or not torch.cuda.is_available():
+            return
+
+        gpu_uuid: Optional[str] = None
+        try:
+            props = torch.cuda.get_device_properties(0)
+            if hasattr(props, "uuid") and props.uuid:
+                u_s = str(props.uuid)
+                gpu_uuid = u_s if u_s.startswith("GPU-") else f"GPU-{u_s}"
+        except Exception:
+            gpu_uuid = None
+
+        try:
+            import pynvml  # type: ignore
+
+            pynvml.nvmlInit()
+            handle = (
+                pynvml.nvmlDeviceGetHandleByUUID(gpu_uuid.encode("utf-8") if isinstance(gpu_uuid, str) else gpu_uuid)
+                if gpu_uuid
+                else pynvml.nvmlDeviceGetHandleByIndex(0)
+            )
+            if float(pynvml.nvmlDeviceGetPowerUsage(handle)) > 0.0:
+                self._read_watts_fn = lambda: float(pynvml.nvmlDeviceGetPowerUsage(handle)) / 1000.0
+                try:
+                    _ = int(pynvml.nvmlDeviceGetTotalEnergyConsumption(handle))
+                    self._read_energy_mj_fn = lambda: int(pynvml.nvmlDeviceGetTotalEnergyConsumption(handle))
+                    self.hw_energy_counter_supported = True
+                except Exception:
+                    self._read_energy_mj_fn = None
+                self.available = True
+                self.backend = "pynvml_20hz"
+        except Exception:
+            pass
+
+        if not self.available:
+            try:
+                nvml = ctypes.CDLL("libnvidia-ml.so.1")
+                if nvml.nvmlInit_v2() == 0:
+                    hc = ctypes.c_void_p()
+                    rc_h = -1
+                    if gpu_uuid:
+                        try:
+                            rc_h = nvml.nvmlDeviceGetHandleByUUID(gpu_uuid.encode("utf-8"), ctypes.byref(hc))
+                        except Exception:
+                            rc_h = -1
+                    if rc_h != 0:
+                        rc_h = nvml.nvmlDeviceGetHandleByIndex_v2(ctypes.c_uint(0), ctypes.byref(hc))
+                    if rc_h == 0:
+                        mw = ctypes.c_uint(0)
+                        if nvml.nvmlDeviceGetPowerUsage(hc, ctypes.byref(mw)) == 0 and mw.value > 0:
+
+                            def _read_w() -> float:
+                                v = ctypes.c_uint(0)
+                                return (float(v.value) / 1000.0) if nvml.nvmlDeviceGetPowerUsage(hc, ctypes.byref(v)) == 0 else 0.0
+
+                            self._read_watts_fn = _read_w
+                            try:
+                                em = ctypes.c_ulonglong(0)
+                                if nvml.nvmlDeviceGetTotalEnergyConsumption(hc, ctypes.byref(em)) == 0:
+
+                                    def _read_e() -> int:
+                                        ev = ctypes.c_ulonglong(0)
+                                        return int(ev.value) if nvml.nvmlDeviceGetTotalEnergyConsumption(hc, ctypes.byref(ev)) == 0 else 0
+
+                                    self._read_energy_mj_fn = _read_e
+                                    self.hw_energy_counter_supported = True
+                            except Exception:
+                                self._read_energy_mj_fn = None
+                            self.available = True
+                            self.backend = "nvml_ctypes_20hz"
+            except Exception:
+                pass
+
+        if self.available and self._read_watts_fn is not None:
+            self._thread = threading.Thread(target=self._poll_loop, daemon=True)
+            self._thread.start()
+            return
+
+        smi_bin = shutil.which("nvidia-smi")
+        if smi_bin is not None:
+            try:
+                proc = subprocess.Popen(
+                    [
+                        smi_bin,
+                        *(["-i", gpu_uuid] if gpu_uuid else ["-i", "0"]),
+                        "--query-gpu=power.draw",
+                        "--format=csv,noheader,nounits",
+                        "-lms",
+                        str(max(10, int(round(1000.0 * self.interval_sec)))),
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    bufsize=1,
+                )
+                assert proc.stdout is not None
+                w0 = float(proc.stdout.readline().strip())
+                if w0 > 0.0:
+                    self._smi_proc = proc
+                    self._latest_smi_watts = w0
+                    with self._lock:
+                        self._samples.append((time.perf_counter(), w0))
+                    self._read_watts_fn = lambda: float(self._latest_smi_watts or 0.0)
+                    self.available = True
+                    self.backend = "nvidia_smi_stream_20hz"
+                    self._thread = threading.Thread(target=self._smi_loop, daemon=True)
+                    self._thread.start()
+                else:
+                    proc.kill()
+            except Exception:
+                if self._smi_proc is not None:
+                    self._smi_proc.kill()
+                    self._smi_proc = None
+
+    def _poll_loop(self) -> None:
+        while not self._stop:
+            try:
+                w = float(self._read_watts_fn())
+                if w > 0.0:
+                    with self._lock:
+                        self._samples.append((time.perf_counter(), w))
+                        if len(self._samples) > 20000:
+                            del self._samples[:10000]
+            except Exception:
+                pass
+            time.sleep(self.interval_sec)
+
+    def _smi_loop(self) -> None:
+        assert self._smi_proc is not None and self._smi_proc.stdout is not None
+        for ln in self._smi_proc.stdout:
+            if self._stop:
+                break
+            s = ln.strip()
+            if not s:
+                continue
+            try:
+                w = float(s)
+                if w > 0.0:
+                    self._latest_smi_watts = w
+                    with self._lock:
+                        self._samples.append((time.perf_counter(), w))
+                        if len(self._samples) > 20000:
+                            del self._samples[:10000]
+            except ValueError:
+                continue
+
+    def calibrate_idle(self, duration_sec: float = 1.0) -> None:
+        if not self.available:
+            return
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        time.sleep(0.3)
+        t0 = time.perf_counter()
+        time.sleep(max(0.15, duration_sec))
+        t1 = time.perf_counter()
+        with self._lock:
+            vals = [w for ts, w in self._samples if t0 <= ts <= t1]
+        if not vals and self._read_watts_fn is not None:
+            vals = [float(self._read_watts_fn())]
+        arr = np.asarray(vals, dtype=np.float64)
+        self.idle_watts = float(np.mean(arr)) if arr.size > 0 else 0.0
+        self.idle_watts_std = float(np.std(arr)) if arr.size > 1 else 0.0
+        self.idle_samples = int(arr.size)
+
+    def measure(self, fn: Any, *, warmup_fn: Any = None, settle_sec: float = 0.2) -> Tuple[Any, Dict[str, Any]]:
+        if not self.available:
+            if warmup_fn is not None:
+                warmup_fn()
+            t0 = time.perf_counter()
+            out = fn()
+            dt = max(1e-6, time.perf_counter() - t0)
+            return out, {
+                "wall_sec": float(dt),
+                "idle_gpu_watts": 0.0,
+                "mean_active_watts": 0.0,
+                "dynamic_watts": 0.0,
+                "peak_active_watts": 0.0,
+                "num_power_samples": 0,
+                "total_joules": 0.0,
+                "dynamic_joules": 0.0,
+            }
+
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        if settle_sec > 0.0:
+            time.sleep(settle_sec)
+        if warmup_fn is not None:
+            warmup_fn()
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+
+        t0 = time.perf_counter()
+        w0 = float(self._read_watts_fn()) if self._read_watts_fn is not None else self.idle_watts
+        e0_mj = int(self._read_energy_mj_fn()) if self._read_energy_mj_fn is not None else 0
+        out = fn()
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        t1 = time.perf_counter()
+        w1 = float(self._read_watts_fn()) if self._read_watts_fn is not None else w0
+        e1_mj = int(self._read_energy_mj_fn()) if self._read_energy_mj_fn is not None else 0
+
+        dt = max(1e-6, t1 - t0)
+        with self._lock:
+            interior = [(ts, w) for ts, w in self._samples if t0 <= ts <= t1]
+        pts = [(t0, w0), *interior, (t1, w1)]
+        trapz_j = 0.0
+        for (ta, wa), (tb, wb) in zip(pts[:-1], pts[1:]):
+            if tb > ta:
+                trapz_j += 0.5 * (wa + wb) * (tb - ta)
+        if trapz_j <= 0.0:
+            trapz_j = 0.5 * (w0 + w1) * dt
+        if self.hw_energy_counter_supported and e1_mj > e0_mj and dt >= 0.4:
+            pmu_j = float(e1_mj - e0_mj) / 1000.0
+            if 0.5 * trapz_j <= pmu_j <= 2.0 * trapz_j:
+                trapz_j = pmu_j
+
+        mean_w = float(trapz_j / dt)
+        dyn_w = float(max(0.0, mean_w - self.idle_watts))
+        all_w = [w for _, w in interior] or [w0, w1]
+        return out, {
+            "wall_sec": float(dt),
+            "idle_gpu_watts": float(self.idle_watts),
+            "mean_active_watts": mean_w,
+            "dynamic_watts": dyn_w,
+            "peak_active_watts": float(max(all_w)),
+            "num_power_samples": int(len(interior)) if interior else 2,
+            "total_joules": float(trapz_j),
+            "dynamic_joules": float(dyn_w * dt),
+        }
+
+    def meta_dict(self) -> Dict[str, Any]:
+        return {
+            "available": bool(self.available),
+            "backend": self.backend,
+            "sample_hz": float(self.sample_hz),
+            "hw_energy_counter_supported": bool(self.hw_energy_counter_supported),
+            "idle_gpu_watts": float(self.idle_watts),
+            "idle_gpu_watts_std": float(self.idle_watts_std),
+            "idle_calibration_samples": int(self.idle_samples),
+        }
+
+    def close(self) -> None:
+        self._stop = True
+        if self._smi_proc is not None:
+            try:
+                self._smi_proc.kill()
+                self._smi_proc.wait(timeout=2.0)
+            except Exception:
+                pass
+            self._smi_proc = None
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+            self._thread = None
+
+
+class OnSMNF4Linear(nn.Module):
+    """Weight-only `NF4` (`group=64` + `FP16` `absmax`) linear layer performing on-SM LUT dequantization every token."""
+
+    def __init__(self, weight: torch.Tensor, bias: Optional[torch.Tensor], lut256_pair: torch.Tensor, group_size: int = 64) -> None:
+        super().__init__()
+        self.out_features = int(weight.shape[0])
+        self.in_features = int(weight.shape[1])
+        self.numel = self.out_features * self.in_features
+        self.group_size = group_size
+        dev = weight.device
+        dt = weight.dtype if weight.dtype in (torch.float16, torch.bfloat16) else torch.float32
+
+        with torch.no_grad():
+            wf = weight.detach().float().reshape(-1)
+            pad = (group_size - (wf.numel() % group_size)) % group_size
+            wf_p = F.pad(wf, (0, pad)) if pad else wf
+            groups = wf_p.view(-1, group_size)
+            absmax_h = groups.abs().amax(dim=-1, keepdim=True).to(torch.float16)
+            af = absmax_h.float().clamp_min(1e-12)
+            idx_u8 = torch.bucketize(groups / af, torch.from_numpy(_NF4_MIDPOINTS).to(device=dev)).to(torch.uint8)
+            packed_u8 = ((idx_u8[:, 0::2] << 4) | idx_u8[:, 1::2]).contiguous()
+            self.compressed_bytes = len(compress_sidecar_bytes(packed_u8.cpu().numpy().tobytes())) + len(
+                compress_sidecar_bytes(absmax_h.cpu().numpy().tobytes())
+            )
+
+        self.register_buffer("packed_idx", packed_u8.to(device=dev, dtype=torch.int32), persistent=False)
+        self.register_buffer("absmax", absmax_h.to(device=dev, dtype=dt), persistent=False)
+        self.register_buffer("lut256_pair", lut256_pair.to(device=dev, dtype=dt), persistent=False)
+        if bias is not None:
+            self.register_buffer("bias", bias.detach().to(device=dev, dtype=dt), persistent=False)
+        else:
+            self.bias = None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        deq_g = F.embedding(self.packed_idx, self.lut256_pair).view(-1, self.group_size) * self.absmax
+        w_deq = deq_g.view(-1)[: self.numel].view(self.out_features, self.in_features)
+        if w_deq.dtype != x.dtype:
+            w_deq = w_deq.to(dtype=x.dtype)
+        b = self.bias.to(dtype=x.dtype) if (self.bias is not None and self.bias.dtype != x.dtype) else self.bias
+        return F.linear(x, w_deq, b)
+
+
+def convert_nanogpt_to_onsm_nf4(gauge_aligned_model: GPT, *, dtype: torch.dtype) -> Tuple[GPT, float]:
+    """Clone `gauge_aligned_model` (`dtype`) and replace all trunk linear layers with `OnSMNF4Linear`."""
+    m = copy.deepcopy(gauge_aligned_model).to(dtype=dtype).eval()
+    dev = next(m.parameters()).device
+    idx_b = np.arange(256, dtype=np.uint8)
+    lut256 = torch.from_numpy(
+        np.stack([_NF4_LEVELS[(idx_b >> 4) & 0x0F], _NF4_LEVELS[idx_b & 0x0F]], axis=-1).astype(np.float32)
+    ).to(device=dev, dtype=dtype)
+    tot_b = 0
+    tot_n = 0
+    for blk in m.transformer.h:
+        for parent, attr in ((blk.attn, "c_attn"), (blk.attn, "c_proj"), (blk.mlp, "c_fc"), (blk.mlp, "c_proj")):
+            orig: nn.Linear = getattr(parent, attr)
+            nf4_l = OnSMNF4Linear(orig.weight, orig.bias, lut256, group_size=64)
+            tot_b += nf4_l.compressed_bytes
+            tot_n += nf4_l.numel
+            setattr(parent, attr, nf4_l)
+    return m, (8.0 * float(tot_b)) / max(1.0, float(tot_n))
