@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+data/input.txt
+data/*.bin
+out/*.pt
+out/*.yuv
+*.egg-info/
+dist/
+build/
+out/
+data/
